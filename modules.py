@@ -122,7 +122,7 @@ class DACI:
         base_logits = classifier(z_refined)
         predicted = base_logits.argmax(dim=1)
         base_margin = self._margin(base_logits, predicted)
-        reliability = 1.0 - uncertainty.clamp(0, 1)
+        reliability = (1.0 - uncertainty.clamp(0, 1)).sqrt()
         presence, absence = [], []
         for concept in range(z_refined.shape[1]):
             low, high = z_refined.clone(), z_refined.clone()

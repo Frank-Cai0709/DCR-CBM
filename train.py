@@ -1,10 +1,3 @@
-"""Two-stage training entry for the compact DCR-CBM release.
-
-Input is an ``.npz`` file containing, for each of train/val/test:
-``<split>_features``, ``<split>_concepts`` and ``<split>_labels``.
-Concept targets may be hard or soft values in [0, 1].
-"""
-
 from __future__ import annotations
 
 import argparse
@@ -18,6 +11,7 @@ import torch
 import torch.nn.functional as F
 
 from dcr_cbm import DCRCBM, DCRConfig, DGCRConfig
+from dcr_cbm.modules import fit_ordinal_quantiles, calibrate_ordinal_scores
 
 
 def seed_everything(seed: int) -> None:
@@ -73,6 +67,12 @@ def main() -> None:
     device = torch.device(args.device)
     data = tensors(args.data, device)
     train = data["train"]
+    # Fit once on training soft labels only. Never refit on validation or test.
+    ordinal_quantiles = fit_ordinal_quantiles(train["concepts"])
+    for values in data.values():
+        values["ordinal_scores"] = calibrate_ordinal_scores(
+            values["concepts"], ordinal_quantiles
+        )
     config = DCRConfig(input_dim=train["features"].shape[1],
                        num_concepts=train["concepts"].shape[1],
                        num_classes=int(max(x["labels"].max().item() for x in data.values())) + 1,
@@ -86,12 +86,12 @@ def main() -> None:
         model.train()
         for idx in batches(len(train["labels"]), args.batch_size, device):
             logits = model.cbl(train["features"][idx]).view(-1, config.num_concepts, config.num_states)
-            loss = model.dedm.loss(logits, train["concepts"][idx])["loss"]
+            loss = model.dedm.loss(logits, train["ordinal_scores"][idx])["loss"]
             optimizer.zero_grad(); loss.backward(); optimizer.step()
         model.eval()
         with torch.no_grad():
             val_logits = model.cbl(data["val"]["features"]).view(-1, config.num_concepts, config.num_states)
-            score = -float(model.dedm.loss(val_logits, data["val"]["concepts"])["loss"])
+            score = -float(model.dedm.loss(val_logits, data["val"]["ordinal_scores"])["loss"])
         best = keep_best(model.cbl, score, best)
     model.cbl.load_state_dict(best[1])
 
@@ -136,7 +136,9 @@ def main() -> None:
 
     args.output.parent.mkdir(parents=True, exist_ok=True)
     payload = model.checkpoint()
-    payload.update({"seed": args.seed, "validation_accuracy": accuracy(model, data["val"]),
+    payload.update({"ordinal_quantiles": ordinal_quantiles.detach().cpu(),
+                    "ordinal_calibration": "positive train labels: Q0/Q25/Q50/Q75",
+                    "seed": args.seed, "validation_accuracy": accuracy(model, data["val"]),
                     "test_accuracy": accuracy(model, data["test"])})
     torch.save(payload, args.output)
     print(json.dumps({"checkpoint": str(args.output), "validation_accuracy": payload["validation_accuracy"],

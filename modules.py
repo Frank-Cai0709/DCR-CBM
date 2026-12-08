@@ -1,5 +1,3 @@
-"""Paper-facing implementations of DEDM, DGCR, and DACI."""
-
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
@@ -30,16 +28,85 @@ class DEDM(nn.Module):
         return {"evidence": evidence, "alpha": alpha, "prob": prob,
                 "strength": strength, "uncertainty": uncertainty, "z": reliable}
 
-    def loss(self, logits: torch.Tensor, soft_concepts: torch.Tensor) -> dict[str, torch.Tensor]:
+    def loss(self, logits: torch.Tensor, ordinal_scores: torch.Tensor) -> dict[str, torch.Tensor]:
+        """DEDM loss for already calibrated ordinal scores in [0, 1].
+
+        Fit calibration quantiles on positive training labels only. Apply the
+        same frozen quantiles to every split before calling this method.
+        Structural zero labels remain zero (the absent-state target).
+        """
         out = self(logits)
-        labels = soft_concepts.float().clamp(0.0, 1.0)
+        if ordinal_scores.shape != logits.shape[:-1]:
+            raise ValueError("ordinal_scores must match logits without its state dimension")
+        if logits.shape[-1] != self.num_states:
+            raise ValueError("last logits dimension must equal num_states")
+        scores = ordinal_scores.to(device=logits.device, dtype=logits.dtype)
+        if not torch.isfinite(scores).all() or ((scores < 0) | (scores > 1)).any():
+            raise ValueError("ordinal_scores must be finite and in [0, 1]")
+        scaled = scores * (self.num_states - 1)
+        lower = scaled.floor().long()
+        upper = scaled.ceil().long()
+        upper_weight = scaled - lower.to(scaled.dtype)
         target = torch.zeros_like(out["prob"])
-        target[..., 0] = 1.0 - labels
-        target[..., -1] = labels
+        target.scatter_add_(-1, lower.unsqueeze(-1), (1.0 - upper_weight).unsqueeze(-1))
+        target.scatter_add_(-1, upper.unsqueeze(-1), upper_weight.unsqueeze(-1))
         state_loss = -(target * out["prob"].clamp_min(1e-8).log()).sum(-1).mean()
         uncertainty_loss = out["uncertainty"].mean()
         return {"loss": state_loss + self.uncertainty_weight * uncertainty_loss,
                 "state_loss": state_loss, "uncertainty_loss": uncertainty_loss, **out}
+
+
+@torch.no_grad()
+def fit_ordinal_quantiles(train_soft_concepts: torch.Tensor) -> torch.Tensor:
+    """Fit per-concept Q0/Q25/Q50/Q75 using positive training labels only.
+
+    Input shape [training samples, concepts]. Save the returned [concepts, 4]
+    tensor and reuse it unchanged for training, validation and test. Duplicate
+    nodes and concepts without positive labels are rejected, as in the audited
+    Q75 experiment, rather than silently inventing a calibration rule.
+    """
+    if train_soft_concepts.ndim != 2 or not train_soft_concepts.is_floating_point():
+        raise ValueError("train_soft_concepts must be a floating-point [N, C] tensor")
+    if not torch.isfinite(train_soft_concepts).all() or ((train_soft_concepts < 0) | (train_soft_concepts > 1)).any():
+        raise ValueError("training labels must be finite and in [0, 1]")
+    qs = train_soft_concepts.new_tensor([0.0, 0.25, 0.5, 0.75])
+    knots = []
+    for concept in range(train_soft_concepts.shape[1]):
+        values = train_soft_concepts[:, concept]
+        positive = values[values > 0]
+        if positive.numel() == 0:
+            raise ValueError(f"concept {concept} has no positive training labels")
+        q = torch.quantile(positive, qs)
+        if not torch.all(q[1:] > q[:-1]):
+            raise ValueError(f"concept {concept} has repeated quantile nodes: {q.tolist()}")
+        knots.append(q)
+    if not knots:
+        raise ValueError("at least one concept is required")
+    return torch.stack(knots)
+
+
+@torch.no_grad()
+def calibrate_ordinal_scores(soft_concepts: torch.Tensor, knots: torch.Tensor) -> torch.Tensor:
+    """Apply frozen training quantiles; 0 and values <= Q0 map to 0, >= Q75 to 1."""
+    if soft_concepts.ndim != 2 or not soft_concepts.is_floating_point():
+        raise ValueError("soft_concepts must be a floating-point [N, C] tensor")
+    if knots.shape != (soft_concepts.shape[1], 4):
+        raise ValueError("knots must have shape [C, 4]")
+    knots = knots.to(device=soft_concepts.device, dtype=soft_concepts.dtype)
+    if not torch.isfinite(soft_concepts).all() or ((soft_concepts < 0) | (soft_concepts > 1)).any():
+        raise ValueError("soft_concepts must be finite and in [0, 1]")
+    if not torch.isfinite(knots).all() or not torch.all(knots[:, 1:] > knots[:, :-1]):
+        raise ValueError("quantile nodes must be finite and strictly increasing")
+    scores = torch.zeros_like(soft_concepts)
+    for concept in range(soft_concepts.shape[1]):
+        values, q = soft_concepts[:, concept], knots[concept]
+        for j in range(3):
+            inside = (values >= q[j]) & (values < q[j + 1])
+            fraction = (values[inside] - q[j]) / (q[j + 1] - q[j])
+            scores[inside, concept] = (j + fraction) / 3.0
+        scores[values >= q[3], concept] = 1.0
+        scores[values <= q[0], concept] = 0.0
+    return scores
 
 
 @dataclass

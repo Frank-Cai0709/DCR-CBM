@@ -182,21 +182,49 @@ class DACI:
         return selected - other
 
     @torch.no_grad()
-    def explain(self, z_refined: torch.Tensor, uncertainty: torch.Tensor,
-                classifier) -> dict[str, torch.Tensor]:
+    def explain(
+        self,
+        z_refined: torch.Tensor,
+        uncertainty: torch.Tensor,
+        classifier,
+    ) -> dict[str, torch.Tensor]:
         if self.low_anchor is None or self.high_anchor is None:
             raise RuntimeError("call fit(train_z_refined) before explain")
+    
         base_logits = classifier(z_refined)
         predicted = base_logits.argmax(dim=1)
         base_margin = self._margin(base_logits, predicted)
+    
         reliability = (1.0 - uncertainty.clamp(0, 1)).sqrt()
         presence, absence = [], []
+    
         for concept in range(z_refined.shape[1]):
             low, high = z_refined.clone(), z_refined.clone()
-            low[:, concept] += reliability[:, concept] * (self.low_anchor[concept] - low[:, concept])
-            high[:, concept] += reliability[:, concept] * (self.high_anchor[concept] - high[:, concept])
-            presence.append((base_margin - self._margin(classifier(low), predicted)).clamp_min(0))
-            absence.append((base_margin - self._margin(classifier(high), predicted)).clamp_min(0))
-        return {"prediction": predicted, "logits": base_logits,
-                "presence_support": torch.stack(presence, dim=1),
-                "absence_support": torch.stack(absence, dim=1)}
+            current = z_refined[:, concept]
+    
+            low_anchor = self.low_anchor[concept].to(current)
+            high_anchor = self.high_anchor[concept].to(current)
+    
+            low_target = torch.minimum(current, low_anchor)
+            high_target = torch.maximum(current, high_anchor)
+    
+            low[:, concept] = (
+                current + reliability[:, concept] * (low_target - current)
+            )
+            high[:, concept] = (
+                current + reliability[:, concept] * (high_target - current)
+            )
+    
+            presence.append(
+                (base_margin - self._margin(classifier(low), predicted)).clamp_min(0)
+            )
+            absence.append(
+                (base_margin - self._margin(classifier(high), predicted)).clamp_min(0)
+            )
+    
+        return {
+            "prediction": predicted,
+            "logits": base_logits,
+            "presence_support": torch.stack(presence, dim=1),
+            "absence_support": torch.stack(absence, dim=1),
+        }
